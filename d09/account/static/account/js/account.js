@@ -1,112 +1,185 @@
-// Ex00 – connexion / déconnexion 100 % AJAX (jQuery), sans jamais recharger la page.
+// =============================================================================
+// Ex00 – Connexion / déconnexion en AJAX (jQuery), sans jamais recharger la page
+// =============================================================================
 //
-// Principe : le serveur renvoie du JSON {html: "..."} contenant le nouveau
-// morceau de page (formulaire OU "Logged as ..."), et on le met dans
-// #account-container. Au rechargement manuel (F5), c'est le template
-// account.html qui choisit le bon morceau selon user.is_authenticated.
+// QU'EST-CE QUE L'AJAX ICI ?
+//   Au lieu de laisser le navigateur envoyer le formulaire (ce qui recharge toute
+//   la page), on l'envoie nous-mêmes en arrière-plan avec $.ajax, puis on met à
+//   jour UNE PARTIE de la page avec la réponse du serveur.
+//
+// LE TRAJET D'UNE ACTION (exemple : clic sur "Login")
+//   1. L'utilisateur valide le formulaire.
+//   2. onLoginFormSubmit() empêche le rechargement et envoie les champs en POST
+//      à l'adresse /account/login/ (attribut "action" du formulaire).
+//   3. La vue Django login_view (account/views.py) vérifie le login/mot de passe
+//      et répond en JSON :
+//        - succès (HTTP 200) : {"html": "<h2>Logged as alice</h2> + bouton Logout"}
+//        - échec  (HTTP 400) : {"errors": {"__all__": ["Please enter a correct..."]}}
+//   4. En cas de succès, replaceAccountContent() remplace le contenu de
+//      #account-container par ce HTML. En cas d'échec, showErrors() affiche
+//      les messages. Dans les deux cas, la page n'a pas été rechargée.
+//
+// Le logout (onLogoutClick) et la création de compte (onRegisterFormSubmit)
+// suivent exactement le même trajet, vers /account/logout/ et /account/register/.
+//
+// Rappel jQuery : $('#id') sélectionne l'élément HTML qui a cet id.
+//                 $(function () { ... }) exécute le code une fois la page chargée.
+// =============================================================================
+
 $(function () {
-  // Lit un cookie par son nom (utilisé pour récupérer le jeton CSRF).
-  function getCookie(name) {
-    let value = null;
-    document.cookie.split(';').forEach(function (cookie) {
-      const c = cookie.trim();
-      if (c.startsWith(name + '=')) {
-        value = decodeURIComponent(c.slice(name.length + 1));
+
+  // La zone de la page qui change : elle contient soit le formulaire de login,
+  // soit "Logged as <user>" + le bouton Logout (voir account.html).
+  const accountContainer = $('#account-container');
+
+
+  // ---------------------------------------------------------------------------
+  // 1. Sécurité CSRF : obligatoire pour que Django accepte nos POST
+  // ---------------------------------------------------------------------------
+  // Django refuse (erreur 403) tout POST qui ne contient pas le "jeton CSRF".
+  // Ce jeton est rangé par Django dans un cookie nommé "csrftoken". On le lit et on
+  // l'ajoute dans l'en-tête "X-CSRFToken" de chaque requête qui modifie des données.
+
+  // Renvoie la valeur du cookie demandé, ou null s'il n'existe pas.
+  // document.cookie ressemble à : "csrftoken=abc123; sessionid=xyz"
+  function getCookieValue(cookieName) {
+    const allCookies = document.cookie.split(';');
+    for (const cookie of allCookies) {
+      const trimmedCookie = cookie.trim();
+      if (trimmedCookie.startsWith(cookieName + '=')) {
+        return decodeURIComponent(trimmedCookie.slice(cookieName.length + 1));
       }
-    });
-    return value;
+    }
+    return null;
   }
 
-  // Django exige un jeton CSRF sur tous les POST. On l'ajoute en en-tête
-  // X-CSRFToken à chaque requête non "sûre" (POST ici).
-  // IMPORTANT (bug corrigé) : on relit le cookie à CHAQUE requête. Django
-  // change le jeton lors d'un login() / logout() ; l'ancienne version le lisait
-  // une seule fois au chargement, donc le logout suivant était refusé (403)
-  // tant qu'on ne rafraîchissait pas la page.
+  // Méthodes HTTP qui ne font que lire : Django n'exige pas de jeton pour elles.
+  const READ_ONLY_METHODS = ['GET', 'HEAD', 'OPTIONS', 'TRACE'];
+
+  // $.ajaxSetup règle des options pour TOUTES les requêtes $.ajax de la page :
+  // beforeSend est appelé juste avant chaque envoi.
+  // IMPORTANT : on relit le cookie à chaque envoi, car Django CHANGE le jeton à
+  // chaque login() et logout(). Le lire une seule fois au chargement faisait
+  // échouer le logout qui suit un login (bug corrigé).
   $.ajaxSetup({
-    beforeSend: function (xhr, settings) {
-      if (!/^(GET|HEAD|OPTIONS|TRACE)$/.test(settings.type)) {
-        xhr.setRequestHeader('X-CSRFToken', getCookie('csrftoken'));
+    beforeSend: function (request, settings) {
+      if (!READ_ONLY_METHODS.includes(settings.type)) {
+        request.setRequestHeader('X-CSRFToken', getCookieValue('csrftoken'));
       }
     }
   });
 
-  const $container = $('#account-container');
 
-  // Soumission du formulaire de login : on bloque l'envoi classique (qui
-  // rechargerait la page) et on envoie les champs en POST via AJAX.
-  // On utilise la délégation d'événement ($container.on(..., '#login-form'))
-  // car le formulaire est remplacé dynamiquement après chaque login/logout.
-  $container.on('submit', '#login-form', function (e) {
-    e.preventDefault();
-    const $form = $(this);
-    $.ajax({
-      url: $form.attr('action'),
-      type: 'POST',
-      data: $form.serialize(),
-      success: function (resp) {
-        // Login OK : le formulaire disparaît, "Logged as <user>" + Logout apparaissent.
-        $container.html(resp.html);
-      },
-      error: function (xhr) {
-        // Login refusé (HTTP 400) : on affiche les erreurs du formulaire.
-        const errors = xhr.responseJSON && xhr.responseJSON.errors;
-        renderErrors($('#form-errors'), errors);
+  // ---------------------------------------------------------------------------
+  // 2. Petites fonctions d'affichage
+  // ---------------------------------------------------------------------------
+
+  // Remplace le contenu de la zone #account-container par le HTML reçu du serveur
+  // (ex. : le formulaire disparaît et "Logged as alice" apparaît à sa place).
+  function replaceAccountContent(newHtml) {
+    accountContainer.html(newHtml);
+  }
+
+  // Affiche les erreurs renvoyées par Django dans la zone errorZone.
+  // errorsByField a la forme { nom_du_champ: ["message 1", "message 2"], ... }
+  // ("__all__" = erreur qui ne concerne pas un champ précis, ex. mauvais mot de passe).
+  // .text() (et non .html()) affiche le message tel quel : aucun HTML ne peut être injecté.
+  function showErrors(errorZone, errorsByField) {
+    errorZone.empty();
+    if (!errorsByField) {
+      errorZone.text('An error occurred.');   // réponse inattendue (serveur arrêté...)
+      return;
+    }
+    for (const fieldName in errorsByField) {
+      for (const message of errorsByField[fieldName]) {
+        errorZone.append($('<div>').text(message));
       }
-    });
-  });
+    }
+  }
 
-  // Bouton "Create user" / "Back" : on affiche l'un des deux blocs et on cache
-  // l'autre avec l'attribut "hidden" (tout est déjà dans la page, pas de requête serveur).
-  $container.on('click', '#show-register', function () {
+  // Bascule entre le formulaire de login et celui de création de compte.
+  // Les deux sont déjà dans la page (_login_form.html) : on cache l'un et on montre
+  // l'autre grâce à l'attribut HTML "hidden". Aucune requête au serveur.
+  function showRegisterForm() {
     $('#login-box').prop('hidden', true);
     $('#register-box').prop('hidden', false);
-  });
-  $container.on('click', '#show-login', function () {
+  }
+
+  function showLoginForm() {
     $('#register-box').prop('hidden', true);
     $('#login-box').prop('hidden', false);
-  });
+  }
 
-  // Création d'utilisateur : POST AJAX. Succès -> l'utilisateur est créé et
-  // connecté, on affiche "Logged as ..." ; erreur -> messages dans #register-errors.
-  $container.on('submit', '#register-form', function (e) {
-    e.preventDefault();
-    const $form = $(this);
+
+  // ---------------------------------------------------------------------------
+  // 3. Envoi d'un formulaire en AJAX (utilisé par le login ET la création de compte)
+  // ---------------------------------------------------------------------------
+  // form       : le formulaire HTML à envoyer (élément jQuery)
+  // errorZone  : où afficher les erreurs si le serveur refuse
+  function sendFormWithAjax(form, errorZone) {
     $.ajax({
-      url: $form.attr('action'),
-      type: 'POST',
-      data: $form.serialize(),
-      success: function (resp) {
-        $container.html(resp.html);
+      url: form.attr('action'),   // adresse indiquée dans <form action="...">
+      type: 'POST',               // le sujet exige la méthode POST
+      data: form.serialize(),     // les champs, ex. "username=alice&password=..."
+
+      // Réponse HTTP 200 : le serveur a accepté et renvoie {html: "..."}.
+      success: function (serverResponse) {
+        replaceAccountContent(serverResponse.html);
       },
-      error: function (xhr) {
-        renderErrors($('#register-errors'), xhr.responseJSON && xhr.responseJSON.errors);
-      }
-    });
-  });
 
-  // Clic sur Logout : POST AJAX, puis on remplace la phrase + le bouton par le
-  // formulaire de login renvoyé par le serveur.
-  $container.on('click', '#logout-btn', function (e) {
-    e.preventDefault();
-    $.ajax({
-      url: $(this).data('url'),
-      type: 'POST',
-      success: function (resp) {
-        $container.html(resp.html);
+      // Réponse en erreur (HTTP 400 = formulaire invalide) : {errors: {...}}.
+      // responseJSON est la réponse du serveur déjà convertie en objet JavaScript.
+      error: function (failedRequest) {
+        const serverResponse = failedRequest.responseJSON;
+        showErrors(errorZone, serverResponse && serverResponse.errors);
       }
-    });
-  });
-
-  // Affiche les erreurs ({champ: [messages]}) dans la zone $box donnée.
-  // .text() (et non .html()) évite toute injection de HTML.
-  function renderErrors($box, errors) {
-    $box.empty();
-    if (!errors) { $box.text('An error occurred.'); return; }
-    Object.keys(errors).forEach(function (field) {
-      errors[field].forEach(function (msg) {
-        $box.append($('<div>').text(msg));
-      });
     });
   }
+
+
+  // ---------------------------------------------------------------------------
+  // 4. Ce qui se passe quand l'utilisateur agit
+  // ---------------------------------------------------------------------------
+
+  // Clic sur "Login" (envoi du formulaire de connexion).
+  // event.preventDefault() empêche l'envoi classique du formulaire, qui rechargerait la page.
+  function onLoginFormSubmit(event) {
+    event.preventDefault();
+    sendFormWithAjax($(this), $('#form-errors'));
+  }
+
+  // Clic sur "Create & login" (envoi du formulaire de création de compte).
+  // Si tout va bien, le compte est créé et l'utilisateur est connecté directement.
+  function onRegisterFormSubmit(event) {
+    event.preventDefault();
+    sendFormWithAjax($(this), $('#register-errors'));
+  }
+
+  // Clic sur "Logout" : POST vers l'adresse rangée dans l'attribut data-url du bouton.
+  // Le serveur déconnecte l'utilisateur et renvoie le formulaire de login à afficher.
+  function onLogoutClick(event) {
+    event.preventDefault();
+    const logoutUrl = $(this).data('url');
+    $.ajax({
+      url: logoutUrl,
+      type: 'POST',
+      success: function (serverResponse) {
+        replaceAccountContent(serverResponse.html);
+      }
+    });
+  }
+
+
+  // ---------------------------------------------------------------------------
+  // 5. Branchement : quel événement déclenche quelle fonction
+  // ---------------------------------------------------------------------------
+  // On écoute les événements sur accountContainer (qui reste toujours dans la page)
+  // plutôt que sur les boutons eux-mêmes : les boutons et formulaires sont REMPLACÉS
+  // à chaque login/logout, donc des écouteurs posés directement dessus seraient perdus.
+  // C'est la "délégation d'événement" : on(événement, sélecteur_de_l'élément_visé, fonction).
+  accountContainer.on('submit', '#login-form',    onLoginFormSubmit);
+  accountContainer.on('submit', '#register-form', onRegisterFormSubmit);
+  accountContainer.on('click',  '#logout-btn',    onLogoutClick);
+  accountContainer.on('click',  '#show-register', showRegisterForm);
+  accountContainer.on('click',  '#show-login',    showLoginForm);
 });
