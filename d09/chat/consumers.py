@@ -24,6 +24,12 @@ navigateur au travers des rechargements, voir chat.js) envoyé dans l'URL du web
     LEAVE_GRACE_SECONDS ; une reprise dans ce délai l'annule.
   - Exception : si le navigateur a envoyé {"type": "leave"} (clic sur "← Rooms"), le
     départ est volontaire et le "left" est annoncé immédiatement.
+
+Un même utilisateur peut avoir PLUSIEURS onglets dans la même room. Pour les autres,
+il n'arrive qu'une fois et ne part qu'une fois :
+  - "joined" n'est diffusé que pour son PREMIER onglet ; un onglet supplémentaire
+    l'affiche seulement chez lui ;
+  - "left" n'est diffusé qu'à la fermeture de son DERNIER onglet.
 """
 import asyncio
 import json
@@ -73,11 +79,15 @@ async def finalize_leave(channel_layer, room_id, username, sid, group, delay):
     if tabs.get(sid, 0) > 0:
         return  # un websocket de cet onglet s'est rouvert entre-temps
     tabs.pop(sid, None)
-    if not tabs:
-        del ONLINE[room_id][username]
+    if tabs:
+        # L'utilisateur a encore un autre onglet ouvert dans cette room : il est
+        # toujours là, donc pas de "left" et la liste des connectés ne change pas.
+        return
+    del ONLINE[room_id][username]
     if not ONLINE[room_id]:
         del ONLINE[room_id]
 
+    # C'était son dernier onglet : il a vraiment quitté la room.
     await channel_layer.group_send(group, {
         'type': 'chat.system',
         'message': f'{username} has left the chat',
@@ -108,6 +118,10 @@ class ChatConsumer(AsyncWebsocketConsumer):
         self.sid, last = self.query_params()
         tabs = ONLINE[self.room_id][self.user.username]
         resumed = last is not None and self.sid in tabs
+        # L'utilisateur est-il déjà dans la room avec un AUTRE onglet ? (ex : deux
+        # onglets du même navigateur). Si oui, ce n'est pas une nouvelle arrivée
+        # pour les autres : on ne diffusera pas de second "joined".
+        already_in_room = bool(tabs) and not resumed
         if resumed:
             # Même onglet qui se reconnecte : on annule un éventuel départ en attente.
             task = PENDING.pop((self.room_id, self.user.username, self.sid), None)
@@ -136,12 +150,19 @@ class ChatConsumer(AsyncWebsocketConsumer):
                 'resumed': False,
                 'messages': await self.last_messages(),
             }))
-            # Ex01 : "<user> has joined the chat" pour tout le groupe, y compris
-            # l'arrivant lui-même (il est déjà membre du groupe).
-            await self.channel_layer.group_send(self.group, {
-                'type': 'chat.system',
-                'message': f'{self.user.username} has joined the chat',
-            })
+            joined_text = f'{self.user.username} has joined the chat'
+            if already_in_room:
+                # Onglet supplémentaire du même utilisateur : le "joined" n'est
+                # affiché que dans ce nouvel onglet. Les autres (et ses autres
+                # onglets) l'ont déjà vu arriver une fois.
+                await self.send(json.dumps({'type': 'system', 'message': joined_text}))
+            else:
+                # Ex01 : "<user> has joined the chat" pour tout le groupe, y compris
+                # l'arrivant lui-même (il est déjà membre du groupe).
+                await self.channel_layer.group_send(self.group, {
+                    'type': 'chat.system',
+                    'message': joined_text,
+                })
         # Ex03 : liste d'utilisateurs à jour pour tout le monde.
         await self.broadcast_users()
 

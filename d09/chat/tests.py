@@ -216,21 +216,50 @@ class RefreshTests(TransactionTestCase):
         await asyncio.sleep(0.2)
 
     @mock.patch.object(consumers, 'LEAVE_GRACE_SECONDS', 0.05)
-    async def test_two_tabs_of_same_user_are_independent(self):
+    async def test_second_tab_of_same_user_joins_and_leaves_once(self):
+        """Deux onglets de bob dans la même room : pour les autres, bob n'arrive
+        qu'une fois et ne part qu'à la fermeture de son dernier onglet."""
         a, b, last = await self._start()
         b2 = communicator(self.room.id, self.bob, last=0, sid='sid-bob-tab-two')
         await b2.connect()
         hist = await b2.receive_json_from()
-        self.assertFalse(hist['resumed'])           # autre onglet : vraie arrivée
-        await self._drain(a, b, b2)
-        await b2.disconnect()                       # l'onglet 2 se ferme...
+        self.assertFalse(hist['resumed'])           # nouvel onglet : 3 derniers messages
+        self.assertEqual([m['message'] for m in hist['messages']], ['m2', 'm3', 'm4'])
+        # Le nouvel onglet affiche son "joined"...
+        got = await b2.receive_json_from()
+        self.assertEqual((got['type'], got['message']), ('system', 'bob has joined the chat'))
+        # ...mais alice et le premier onglet de bob ne reçoivent pas de second "joined".
+        for c in (a, b, b2):
+            got = await c.receive_json_from()
+            self.assertEqual((got['type'], got['users']), ('users', ['alice', 'bob']))
+            self.assertTrue(await c.receive_nothing(timeout=0.1))
+
+        await b2.disconnect()                       # l'onglet 2 se ferme : pas de "left"
         await asyncio.sleep(0.2)
-        self.assertEqual((await a.receive_json_from())['message'],
-                         'bob has left the chat')
-        self.assertEqual((await a.receive_json_from())['users'], ['alice', 'bob'])
+        self.assertTrue(await a.receive_nothing(timeout=0.1))
+        self.assertEqual(sorted(consumers.ONLINE[self.room.id]), ['alice', 'bob'])
+
+        await b.disconnect()                        # dernier onglet de bob : "left"
+        await asyncio.sleep(0.2)
+        self.assertEqual((await a.receive_json_from())['message'], 'bob has left the chat')
+        self.assertEqual((await a.receive_json_from())['users'], ['alice'])
+        await a.disconnect()
+        await asyncio.sleep(0.2)
+
+    @mock.patch.object(consumers, 'LEAVE_GRACE_SECONDS', 5)
+    async def test_rooms_link_in_one_of_two_tabs_announces_nothing(self):
+        """"← Rooms" dans un onglet alors qu'un autre onglet de bob reste dans la room."""
+        a, b, last = await self._start()
+        b2 = communicator(self.room.id, self.bob, last=0, sid='sid-bob-tab-two')
+        await b2.connect()
+        await self._drain(a, b, b2)
+        await b2.send_json_to({'type': 'leave'})
+        await b2.disconnect()
+        self.assertTrue(await a.receive_nothing(timeout=0.4))
+        self.assertEqual(sorted(consumers.ONLINE[self.room.id]), ['alice', 'bob'])
+        self.assertFalse(consumers.PENDING)
         await a.disconnect()
         await b.disconnect()
-        await asyncio.sleep(0.2)
 
     @mock.patch.object(consumers, 'LEAVE_GRACE_SECONDS', 0.05)
     async def test_missing_or_invalid_sid_is_a_new_arrival(self):
